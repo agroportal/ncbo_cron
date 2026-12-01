@@ -18,14 +18,31 @@ require 'net/http'
 
 
 require 'optparse'
+
+# Which source submissions to import
+module ImportScope
+  LATEST = :latest   # the source latest submission
+  MISSING = :missing # all, or only those created after the target ontology latest one if it exists
+end
+
 ontologies_acronyms = ''
 ontology_source = ''
 source_apikey = ''
 username = ''
+target_acronym = ''
+import_scope = ImportScope::LATEST
 opt_parser = OptionParser.new do |opts|
   opts.banner = 'Usage: ncbo_ontology_import [options]'
   opts.on('-o', '--ontologies ACRONYM1,ACRONYM2', 'Comma-separated list of ontologies to import') do |acronym|
     ontologies_acronyms = acronym
+  end
+
+  opts.on('--target-acronym ACRONYM', 'The acronym of the ontology on the target portal (default: the source one)') do |acronym|
+    target_acronym = acronym.to_s
+  end
+
+  opts.on('--all-submissions', 'Import all the submissions, or only those created after the target ontology latest one if it exists') do
+    import_scope = ImportScope::MISSING
   end
 
   opts.on('--from URL', 'The ontoportal api url source of the ontology') do |url|
@@ -57,6 +74,11 @@ TARGETED_PORTAL_USER = username
 # The list of acronyms of ontologies to import
 ONTOLOGIES_TO_IMPORT = ontologies_acronyms.split(',') || []
 
+# The acronym of the ontology on the target portal, empty to keep the source one
+TARGET_ACRONYM = target_acronym
+
+IMPORT_SCOPE = import_scope
+
 def get_user(username)
   user = LinkedData::Models::User.find(username).first
   raise "The user #{username} does not exist" if user.nil?
@@ -65,10 +87,10 @@ def get_user(username)
 end
 
 # A function to create a new ontology (if already Acronym already existing on the portal it will return HTTPConflict)
-def create_ontology(ont_info)
+def create_ontology(ont_info, acronym)
   new_ontology = LinkedData::Models::Ontology.new
 
-  new_ontology.acronym = ont_info['acronym']
+  new_ontology.acronym = acronym
   new_ontology.name = ont_info['name']
   new_ontology.administeredBy = [USER]
   if ont_info['viewingRestriction'] == 'private'
@@ -160,6 +182,9 @@ TARGET_APIKEY = USER.apikey
 
 SOURCE_APIKEY == '' && abort('--from-apikey has to be set')
 SOURCE_API == '' && abort('--from has to be set')
+ONTOLOGIES_TO_IMPORT.size > 1 && !TARGET_ACRONYM.empty? && abort('--target-acronym needs a single ontology')
+
+ARCHIVED_STATUS = LinkedData::Models::SubmissionStatus.find('ARCHIVED').first
 
 def result_log(ressource, errors)
   if !errors
@@ -169,19 +194,63 @@ def result_log(ressource, errors)
   end
 end
 
-# Go through all ontologies acronym and get their latest_submission informations
-ONTOLOGIES_TO_IMPORT.each do |ont|
-  sub_info = JSON.parse(Net::HTTP.get(URI.parse("#{SOURCE_API}/ontologies/#{ont}/latest_submission?apikey=#{SOURCE_APIKEY}&display=all")))
-  puts "Import #{ont} ",
-       "From #{SOURCE_API}"
-  # if the ontology is already created then it will return HTTPConflict, no consequences
-  raise "The ontology #{ont} does not exist" if sub_info['ontology'].nil?
+# The source submissions to import, oldest first. e.g. AGROTERMOS-TEST (#2..#9) into AGROTERMOS (#1, 2024-04-16):
+#   LATEST  => [#9]
+#   MISSING => [#2..#9], those created after 2024-04-16
+def source_submissions(acronym, target_ontology)
+  if IMPORT_SCOPE == ImportScope::LATEST
+    sub_info = JSON.parse(Net::HTTP.get(URI.parse("#{SOURCE_API}/ontologies/#{acronym}/latest_submission?apikey=#{SOURCE_APIKEY}&display=all")))
+    raise "The ontology #{acronym} does not exist" if sub_info['ontology'].nil?
 
-  new_ontology ||= LinkedData::Models::Ontology.where(acronym: ont).first
+    return [sub_info]
+  end
+
+  subs = JSON.parse(Net::HTTP.get(URI.parse("#{SOURCE_API}/ontologies/#{acronym}/submissions?apikey=#{SOURCE_APIKEY}&display=all")))
+  raise "The ontology #{acronym} does not exist" unless subs.is_a?(Array)
+
+  subs = subs.sort_by { |s| s['submissionId'] }
+  last = target_ontology&.latest_submission(status: :any)
+  return subs if last.nil?
+
+  last.bring(:creationDate) if last.bring?(:creationDate)
+  subs.select { |s| DateTime.parse(s['creationDate']) > last.creationDate }
+end
+
+# Copy a source submission into the target ontology, with the file it was parsed from.
+# The file comes from the source download endpoint: a pullLocation only serves its current content.
+def import_submission(sub_info, ontology, status = nil)
+  submission = upload_submission(sub_info, ontology)
+  submission.submissionId = ontology.next_submission_id
+  submission.add_submission_status(status) if status
+
+  # Store the file in the target repository, e.g. <repository>/AGROTERMOS/2/agrotermos.rdf
+  file, filename = LinkedData::Utils::FileHelpers.download_file("#{sub_info['id']}/download?apikey=#{SOURCE_APIKEY}")
+  submission.uploadFilePath = LinkedData::Models::OntologySubmission.copy_file_repository(ontology.acronym, submission.submissionId, file, filename)
+  file.close
+
+  unless submission.valid?
+    result_log(sub_info['id'], submission.errors)
+    FileUtils.rm_f(submission.uploadFilePath)
+    return nil
+  end
+
+  submission.save
+  result_log(sub_info['id'], nil)
+  submission
+end
+
+# Go through all ontologies acronym and import their submissions under the target acronym
+ONTOLOGIES_TO_IMPORT.each do |ont|
+  target = TARGET_ACRONYM.empty? ? ont : TARGET_ACRONYM
+  new_ontology = LinkedData::Models::Ontology.find(target).include(:acronym).first
+  subs = source_submissions(ont, new_ontology)
+  puts "Import #{ont} as #{target} (#{subs.size} submissions) ",
+       "From #{SOURCE_API}"
+  next if subs.empty?
 
   if new_ontology.nil?
-    puts "Creating ontology #{ont}"
-    new_ontology = create_ontology(sub_info['ontology'])
+    puts "Creating ontology #{target}"
+    new_ontology = create_ontology(subs.last['ontology'], target)
     errors = nil
     if new_ontology.valid?
       new_ontology.save
@@ -189,16 +258,16 @@ ONTOLOGIES_TO_IMPORT.each do |ont|
       errors = new_ontology.errors
       new_ontology = nil
     end
-    result_log ont, errors
+    result_log target, errors
+    next if new_ontology.nil?
   end
-  
-  new_submission = upload_submission(sub_info, new_ontology)
 
-  if new_submission.valid?
-    new_submission.save
-    errors = nil
-  else
-    errors = new_submission.errors
-  end
-  result_log(sub_info["id"], errors)
+  # Process the newest one only: the older ones are history, archived as processing the newest would do
+  *history, newest = subs
+  history.each { |sub_info| import_submission(sub_info, new_ontology, ARCHIVED_STATUS) }
+  new_submission = import_submission(newest, new_ontology)
+  next if new_submission.nil?
+
+  NcboCron::Models::OntologySubmissionParser.new.queue_submission(new_submission, { all: true })
+  puts "Queued #{target} submission #{new_submission.submissionId} for processing"
 end
