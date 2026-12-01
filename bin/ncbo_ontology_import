@@ -116,6 +116,27 @@ def create_ontology(ont_info, acronym)
   new_ontology
 end
 
+# Link the submission to the source agents that exist on this portal, e.g. a rename within one portal.
+# Agents of another portal are not found and stay unset: creating them is not supported.
+def link_agents(sub_info, submission)
+  LinkedData::Models::OntologySubmission.agents_attrs.each do |attr|
+    agents = [sub_info[attr.to_s]].flatten.compact.filter_map { |agent| local_agent(agent) }
+    next if agents.empty?
+
+    list = submission.class.attribute_settings(attr)[:enforce].include?(:list)
+    submission.send("#{attr}=", list ? agents : agents.first)
+  end
+end
+
+# Find a source agent here by its UUID: the API may serve ids under another prefix than the stored one.
+#   http://localhost:9393/Agents/<uuid> => http://data.bioontology.org/Agents/<uuid>
+def local_agent(agent)
+  uuid = (agent.is_a?(Hash) ? agent['@id'] : agent).to_s.split('/').last
+  return nil if uuid.blank?
+
+  LinkedData::Models::Agent.find(RDF::URI.new(LinkedData::Models::Agent.id_prefix + uuid)).first
+end
+
 # A function that take the submission informations from the source Ontoportal to create a new submission
 # 2 possibilities:
 # - the source Ontoportal pulls the ontology from an URL (pullLocation is filled), in this case we directly pull from this URL
@@ -166,13 +187,14 @@ def upload_submission(sub_info, ontology)
       elsif attribute_settings[:enforce]&.include?(:uri)
         value = RDF::IRI.new(value)
       elsif attribute_settings[:enforce]&.include?(:Agent)
-        next #TODO implement agent auto-creation
+        next # see link_agents
       end
     end
 
     new_submission.send("#{key}=", value)
   end
 
+  link_agents(sub_info, new_submission)
   new_submission
 end
 
