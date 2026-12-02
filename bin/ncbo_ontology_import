@@ -120,7 +120,7 @@ end
 # Agents of another portal are not found and stay unset: creating them is not supported.
 def link_agents(sub_info, submission)
   LinkedData::Models::OntologySubmission.agents_attrs.each do |attr|
-    agents = [sub_info[attr.to_s]].flatten.compact.filter_map { |agent| local_agent(agent) }
+    agents = [sub_info[attr.to_s]].flatten.compact.filter_map { |agent| local_resource(LinkedData::Models::Agent, agent) }
     next if agents.empty?
 
     list = submission.class.attribute_settings(attr)[:enforce].include?(:list)
@@ -128,13 +128,33 @@ def link_agents(sub_info, submission)
   end
 end
 
-# Find a source agent here by its UUID: the API may serve ids under another prefix than the stored one.
+# Find a source agent or contact here by its UUID: the API may serve ids under another prefix than the stored one.
 #   http://localhost:9393/Agents/<uuid> => http://data.bioontology.org/Agents/<uuid>
-def local_agent(agent)
-  uuid = (agent.is_a?(Hash) ? agent['@id'] : agent).to_s.split('/').last
+def local_resource(model, resource)
+  uuid = (resource.is_a?(Hash) ? resource['@id'] : resource).to_s.split('/').last
   return nil if uuid.blank?
 
-  LinkedData::Models::Agent.find(RDF::URI.new(LinkedData::Models::Agent.id_prefix + uuid)).first
+  model.find(RDF::URI.new(model.id_prefix + uuid)).first
+end
+
+# Find a contact by email, or create it
+def contact_by_email(name, email)
+  contact = LinkedData::Models::Contact.where(email: email).first
+  return contact if contact
+
+  puts "created a new contact; name: #{name}, email: #{email}"
+  LinkedData::Models::Contact.new(name: name, email: email).save
+end
+
+# Keep the source contacts: those of this portal by UUID, e.g. a rename within one portal, others by email.
+# The admin user stands in when the source has none: a submission needs a contact.
+def source_contacts(sub_info)
+  contacts = Array(sub_info['contact']).filter_map do |contact|
+    next nil if contact['name'].blank? || contact['email'].blank?
+
+    local_resource(LinkedData::Models::Contact, contact) || contact_by_email(contact['name'], contact['email'])
+  end
+  contacts.empty? ? [contact_by_email(USER.username, USER.email)] : contacts
 end
 
 # Whether the source apikey belongs to a user of this portal, e.g. a rename within one portal.
@@ -168,13 +188,7 @@ def upload_submission(sub_info, ontology)
   end
   to_copy["ontology"] = ontology
 
-  contact = LinkedData::Models::Contact.where(email: USER.email).first
-  unless contact
-    contact = LinkedData::Models::Contact.new(name: USER.username, email: USER.email).save
-    puts "created a new contact; name: #{USER.username}, email: #{USER.email}"
-  end
-
-  to_copy["contact"] = [contact]
+  to_copy["contact"] = source_contacts(sub_info)
   to_copy["hasOntologyLanguage"] = LinkedData::Models::OntologyFormat.where(acronym: sub_info["hasOntologyLanguage"]).first
 
   to_copy.each do |key, value|
