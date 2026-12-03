@@ -20,6 +20,7 @@ module NcboCron
         :generate_foops => true,
         :generate_oops => true,
         :generate_vowl => true,
+        :generate_documentation => false,
         :remote_pull => false
       }
 
