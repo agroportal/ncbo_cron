@@ -257,6 +257,8 @@ module NcboCron
         statuses.select! { |st| st.id.to_s["DIFF"].nil? }
         statuses.select! { |st| st.id.to_s["ARCHIVED"].nil? }
         statuses.select! { |st| st.id.to_s["RDF_LABELS"].nil? }
+        format = sub.hasOntologyLanguage
+        statuses.select! { |st| st.id.to_s["VOWL"].nil? } if format&.skos? || format&.umls?
 
         statuses.each do |ok|
           found = false
